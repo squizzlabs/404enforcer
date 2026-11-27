@@ -1,0 +1,143 @@
+# 404enforcer
+
+Checks Cloudflare analytics for **r2z2.zkillboard.com** every **20 minutes**.
+An IP with **more than 50 edge HTTP 404 responses in any one-minute UTC bucket**
+is blocked on that hostname for **one hour**. Other hostnames are unaffected.
+Uses Python 3.10+ standard library on Linux.
+
+Blocked requests receive HTTP 429 with a JSON message explaining the excessive
+404 responses, asking the client to retry in one hour, and linking to the
+[R2Z2 API documentation](https://zkillboard.com/api/docs/). This is a fixed
+message, not a countdown. The response is configured on our managed rule only
+and is applied on the next successful enforcement run (including existing rules).
+
+## Cloudflare setup
+
+1. Create a Cloudflare API token scoped to the `zkillboard.com` zone with
+   **Zone / Analytics / Read** and **Zone / Zone WAF / Edit** permissions.
+   The token must be able to query `httpRequestsAdaptiveGroups` including
+   `clientIP`, `datetimeMinute`, and `avg.sampleInterval` for your zone.
+2. Ensure the zone has a custom WAF entry point ruleset. If you already have
+   custom WAF rules, it exists. For a zone with none, create an empty entry point
+   via the API (only if one does not already exist):
+
+   ```sh
+   curl --fail-with-body "https://api.cloudflare.com/client/v4/zones/$CF_ZONE_ID/rulesets" \
+     -H "Authorization: Bearer $CF_API_TOKEN" \
+     -H 'Content-Type: application/json' \
+     --data '{"name":"Custom WAF rules","kind":"zone","phase":"http_request_firewall_custom","rules":[]}'
+   ```
+
+   One available custom-rule slot is required. The first enforcement run with
+   offenders creates a rule with ref `enforcer404_r2z2_v1`; subsequent runs patch
+   only that rule. Existing rules are preserved. Earlier terminating/skip rules
+   can prevent this rule from running; review the rule order in your WAF.
+## Run with Docker (recommended)
+
+This launcher uses your existing Docker Engine directly. Compose and Buildx
+are not required; it selects Docker's legacy builder explicitly.
+
+With `.env` already configured, run:
+
+```sh
+sudo ./deploy/docker.sh up
+sudo ./deploy/docker.sh logs
+```
+
+`up` builds the image and starts the container named `404enforcer`. Run it again
+after code or `.env` changes to rebuild and replace that container. The previous
+container remains running if the build fails. Only containers labeled as owned
+by this launcher are replaced. Do not run a second scheduler via cron or Compose.
+
+Other commands:
+
+```sh
+sudo ./deploy/docker.sh dry-run  # Build and preview once, without changing rules
+sudo ./deploy/docker.sh status
+sudo ./deploy/docker.sh stop
+```
+
+If you have not configured credentials yet, copy `.env.example` to `.env`, fill
+in `CF_API_TOKEN`, `CF_ZONE_ID`, and optional `ALLOWLIST`, then `chmod 600 .env`.
+Use unquoted `KEY=value` entries: Docker's `--env-file` treats quotes literally.
+Omit `sudo` if your account already has access to the Docker daemon.
+
+The container runs a check immediately at startup and every 20 minutes after
+that. No host cron is needed. Checks never overlap, and execution time does not
+shift the cadence. Failed checks are logged and retried at the next scheduled
+slot; missed slots during a long check are skipped. Restarting the container
+starts a new cadence and an immediate check.
+
+Credentials are injected at runtime from `.env`; they are excluded from the
+Docker build context. The container runs as a non-root user with a read-only
+filesystem and a temporary directory for its lock. No persistent volume is
+needed because ban state and expiry live in Cloudflare. Docker logs rotate at
+10 MB with three files retained.
+
+Sampled estimates are included automatically. Stopping the container leaves
+published bans to expire at their original deadlines; disable/delete the managed
+WAF rule to lift them immediately.
+
+`compose.yaml` remains available as an optional alternative on machines that
+already have Compose and Buildx installed. Do not run both launchers at once.
+
+## Run without Docker
+
+Place this directory at `/opt/404enforcer`, owned by the account running cron.
+Copy `.env.example` to `.env`, fill in credentials, and run `chmod 600 .env`.
+The shell launcher reads `.env` as shell assignments; quote values if necessary.
+Preview with `/opt/404enforcer/deploy/run.sh --dry-run`. Add the line from
+`deploy/crontab` to that user's existing crontab using `crontab -e` and configure
+rotation for `enforcer.log`. For another path, edit both deployment files.
+Alternatively export `CF_API_TOKEN` and `CF_ZONE_ID` and run `python3 enforcer.py`.
+
+`ALLOWLIST` accepts comma-separated IP addresses or CIDRs (IPv4 or IPv6).
+Adding an active banned IP to the allowlist removes its managed ban on the next
+successful run. Run only one scheduled instance (Docker or cron); the lock does
+not coordinate separate containers or machines. Never commit credentials.
+
+## Counting and expiration
+
+Each run queries the previous 20 complete minutes with a two-minute ingestion
+buffer. This checks individual minute buckets, not a 20-minute average or a
+rolling 60-second window. Scheduled runs inspect contiguous windows under normal
+operation; missed runs and records arriving more than two minutes late are not
+backfilled. Detection may take roughly 22 minutes after a threshold crossing.
+Only 404s returned to the visitor by Cloudflare count, including cached 404s.
+
+Cloudflare adaptive analytics may return estimates. Both actual runs and dry
+runs include sampled counts automatically: a reported count above 50 qualifies,
+even when it is estimated. Actual counts can be higher or lower. Dry runs use
+the same selection policy but do not modify Cloudflare. Exact, complete detection
+at high volume requires a raw-log data source instead. Dataset/field access
+depends on your Cloudflare entitlements.
+
+Every ban expression includes `http.host eq "r2z2.zkillboard.com"`, the client IP,
+and `http.request.timestamp.sec lt <expiry>`. The expiry is set to one hour from
+preparing the update; API latency/propagation can slightly shorten effective
+blocking. Cloudflare stops matching at expiry even if this program goes offline.
+No separate cleanup job is needed. Expired entries are removed on the next
+successful run, and an empty rule becomes `false`. Active bans are not extended;
+an IP can receive another ban for later qualifying traffic.
+
+The managed expression is the durable state, so a lost API response does not
+lose expiry information. Do not manually edit the managed rule; unexpected
+expressions, disabled rules, or changed actions cause the job to fail rather than
+overwrite the change. To stop enforcement, stop the container or remove the cron entry, and disable
+or delete the managed rule in Cloudflare.
+
+The rule has Cloudflare's 4,096-character expression limit. Entries sharing an
+expiry are grouped to save space. If capacity is exceeded, the entire update
+fails without changing existing bans. Analytics results are sorted by count;
+if 10,000 rows are returned and the last is still above threshold, the run also
+fails rather than silently omit qualifying IPs. API failures exit nonzero and
+are retried by the next scheduled run. Already-published bans still expire.
+For larger ban volumes this design needs multiple managed rules or another
+storage/enforcement mechanism.
+
+## Cloudflare references
+
+- [Analytics sampling](https://developers.cloudflare.com/analytics/graphql-api/sampling/)
+- [Request timestamp field](https://developers.cloudflare.com/ruleset-engine/rules-language/fields/reference/http.request.timestamp.sec/)
+- [Add a custom rule](https://developers.cloudflare.com/ruleset-engine/rulesets-api/add-rule/)
+- [Update a custom rule](https://developers.cloudflare.com/ruleset-engine/rulesets-api/update-rule/)

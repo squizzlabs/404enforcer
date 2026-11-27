@@ -1,0 +1,2 @@
+# Install in the crontab of the user who owns /opt/404enforcer.
+*/20 * * * * /opt/404enforcer/deploy/run.sh >> /opt/404enforcer/enforcer.log 2>&1
