@@ -152,11 +152,18 @@ def enforce(api, dry_run=False, allowlist=(), now=None):
 
 
 def main():
+    global THRESHOLD
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true', help='Read analytics/rules without changing Cloudflare')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
+        try:
+            THRESHOLD = int(os.getenv('THRESHOLD', '50'))
+        except ValueError:
+            raise ValueError('THRESHOLD must be a positive integer') from None
+        if THRESHOLD < 1:
+            raise ValueError('THRESHOLD must be a positive integer')
         token, zone = os.environ['CF_API_TOKEN'], os.environ['CF_ZONE_ID']
         if not token or not re.fullmatch(r'[0-9a-fA-F]{32}', zone):
             raise ValueError('Provide CF_API_TOKEN and a 32-character CF_ZONE_ID')

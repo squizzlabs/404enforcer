@@ -1,7 +1,8 @@
 # 404enforcer
 
 Checks Cloudflare analytics for **r2z2.zkillboard.com** every **20 minutes**.
-An IP with **more than 50 edge HTTP 404 responses in any one-minute UTC bucket**
+An IP with **more than `THRESHOLD` edge HTTP 404 responses in any one-minute UTC bucket**
+(default: **50**)
 is blocked on that hostname for **one hour**. Other hostnames are unaffected.
 Uses Python 3.10+ standard library on Linux.
 
@@ -58,7 +59,7 @@ sudo ./deploy/docker.sh stop
 ```
 
 If you have not configured credentials yet, copy `.env.example` to `.env`, fill
-in `CF_API_TOKEN`, `CF_ZONE_ID`, and optional `ALLOWLIST`, then `chmod 600 .env`.
+in `CF_API_TOKEN`, `CF_ZONE_ID`, and optional `ALLOWLIST` and `THRESHOLD`, then `chmod 600 .env`.
 Use unquoted `KEY=value` entries: Docker's `--env-file` treats quotes literally.
 Omit `sudo` if your account already has access to the Docker daemon.
 
@@ -91,6 +92,11 @@ Preview with `/opt/404enforcer/deploy/run.sh --dry-run`. Add the line from
 rotation for `enforcer.log`. For another path, edit both deployment files.
 Alternatively export `CF_API_TOKEN` and `CF_ZONE_ID` and run `python3 enforcer.py`.
 
+`THRESHOLD` is a positive integer, defaulting to `50`. For example, set
+`THRESHOLD=100` in `.env` to ban at 101 or more 404s in a minute. Rebuild/restart
+the Docker container with `sudo ./deploy/docker.sh up` after changing `.env`.
+Existing bans retain their original expiry when the threshold changes.
+
 `ALLOWLIST` accepts comma-separated IP addresses or CIDRs (IPv4 or IPv6).
 Adding an active banned IP to the allowlist removes its managed ban on the next
 successful run. Run only one scheduled instance (Docker or cron); the lock does
@@ -106,7 +112,7 @@ backfilled. Detection may take roughly 22 minutes after a threshold crossing.
 Only 404s returned to the visitor by Cloudflare count, including cached 404s.
 
 Cloudflare adaptive analytics may return estimates. Both actual runs and dry
-runs include sampled counts automatically: a reported count above 50 qualifies,
+runs include sampled counts automatically: a reported count above `THRESHOLD` qualifies,
 even when it is estimated. Actual counts can be higher or lower. Dry runs use
 the same selection policy but do not modify Cloudflare. Exact, complete detection
 at high volume requires a raw-log data source instead. Dataset/field access
