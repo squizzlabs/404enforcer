@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hostname-scoped Cloudflare 404 enforcement. Python 3.10+, Linux."""
+"""Hostname-scoped Cloudflare 404 and sequence polling enforcement. Python 3.10+, Linux."""
 import argparse
 import fcntl
 import ipaddress
@@ -17,12 +17,13 @@ HOST = 'r2z2.zkillboard.com'
 REF = 'enforcer404_r2z2_v1'
 LIMIT = 10000
 THRESHOLD = 50
+SEQUENCE_THRESHOLD = 10
 BLOCK_RESPONSE = {
     'status_code': 429,
     'content_type': 'application/json',
     'content': json.dumps({
         'error': 'temporarily_blocked',
-        'message': 'Your IP has been temporarily blocked for excessive 404 responses. '
+        'message': 'Your IP has been temporarily blocked for excessive 404 responses or sequence.json requests. '
                    'Please retry in one hour and review the R2Z2 documentation before resuming requests.',
         'documentation': 'https://zkillboard.com/api/docs/',
     }),
@@ -35,6 +36,8 @@ QUERY = '''query Errors($zone: string, $host: string, $start: Time, $end: Time) 
     }) { count avg { sampleInterval } dimensions { clientIP datetimeMinute } }
   } }
 }'''
+SEQUENCE_QUERY = QUERY.replace('query Errors(', 'query Sequence(').replace(
+    'edgeResponseStatus: 404', 'clientRequestPath: "/ephemeral/sequence.json"')
 
 
 class Cloudflare:
@@ -58,17 +61,18 @@ class Cloudflare:
             raise RuntimeError(f'Cloudflare rejected request: {data.get("errors")}')
         return data
 
-    def rows(self, now):
+    def rows(self, now, query=QUERY, threshold=None):
+        threshold = THRESHOLD if threshold is None else threshold
         # Fixed UTC minutes, allowing two minutes for analytics ingestion.
         end = int(now // 60) * 60 - 120
         stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
-        data = self.request('POST', '/graphql', {'query': QUERY, 'variables': {
+        data = self.request('POST', '/graphql', {'query': query, 'variables': {
             'zone': self.zone, 'host': HOST, 'start': stamp(end - 1200), 'end': stamp(end)}})
         zones = data['data']['viewer']['zones']
         if len(zones) != 1:
             raise RuntimeError('Expected one accessible Cloudflare zone')
         rows = zones[0]['httpRequestsAdaptiveGroups']
-        if len(rows) >= LIMIT and rows[-1]['count'] > THRESHOLD:
+        if len(rows) >= LIMIT and rows[-1]['count'] > threshold:
             raise RuntimeError('Analytics result truncated above threshold; refusing partial enforcement')
         return rows
 
@@ -76,10 +80,11 @@ class Cloudflare:
         return self.request('GET', self.base + '/rulesets/phases/http_request_firewall_custom/entrypoint')['result']
 
 
-def candidates(rows, allowlist=()):
+def candidates(rows, allowlist=(), threshold=None):
+    threshold = THRESHOLD if threshold is None else threshold
     result = set()
     for row in rows:
-        if row['count'] <= THRESHOLD:
+        if row['count'] <= threshold:
             continue
         ip = ipaddress.ip_address(row['dimensions']['clientIP'])
         if not any(ip in network for network in allowlist):
@@ -127,6 +132,9 @@ def enforce(api, dry_run=False, allowlist=(), now=None):
     bans = {ip: expiry for ip, expiry in old.items() if expiry > now
             and not any(ipaddress.ip_address(ip) in net for net in allowlist)}
     offenders = candidates(api.rows(now), allowlist)
+    offenders.update(candidates(
+        api.rows(now, query=SEQUENCE_QUERY, threshold=SEQUENCE_THRESHOLD),
+        allowlist, threshold=SEQUENCE_THRESHOLD))
     # Start the hour just before publishing, not before potentially slow analytics.
     expiry = (int(time.time()) if supplied_now is None else supplied_now) + 3600
     for ip in offenders:

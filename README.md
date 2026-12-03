@@ -1,13 +1,19 @@
 # 404enforcer
 
 Checks Cloudflare analytics for **r2z2.zkillboard.com** every **20 minutes**.
-An IP with **more than `THRESHOLD` edge HTTP 404 responses in any one-minute UTC bucket**
-(default: **50**)
-is blocked on that hostname for **one hour**. Other hostnames are unaffected.
+An IP is blocked on that hostname for **one hour** if either limit is exceeded
+in any one-minute UTC bucket:
+
+- **More than `THRESHOLD` edge HTTP 404 responses** (default: **50**).
+- **More than 10 requests to `/ephemeral/sequence.json`**, regardless of response
+  status or HTTP method. Query strings do not affect path matching.
+
+Other hostnames are unaffected. Both checks share the existing managed WAF rule,
+allowlist, and ban expiry; no additional WAF rule slot is needed.
 Uses Python 3.10+ standard library on Linux.
 
 Blocked requests receive HTTP 429 with a JSON message explaining the excessive
-404 responses, asking the client to retry in one hour, and linking to the
+404 responses or sequence.json requests, asking the client to retry in one hour, and linking to the
 [R2Z2 API documentation](https://zkillboard.com/api/docs/). This is a fixed
 message, not a countdown. The response is configured on our managed rule only
 and is applied on the next successful enforcement run (including existing rules).
@@ -17,7 +23,8 @@ and is applied on the next successful enforcement run (including existing rules)
 1. Create a Cloudflare API token scoped to the `zkillboard.com` zone with
    **Zone / Analytics / Read** and **Zone / Zone WAF / Edit** permissions.
    The token must be able to query `httpRequestsAdaptiveGroups` including
-   `clientIP`, `datetimeMinute`, and `avg.sampleInterval` for your zone.
+   `clientIP`, `datetimeMinute`, and `avg.sampleInterval`, and filter on
+   `clientRequestPath` for your zone.
 2. Ensure the zone has a custom WAF entry point ruleset. If you already have
    custom WAF rules, it exists. For a zone with none, create an empty entry point
    via the API (only if one does not already exist):
@@ -96,6 +103,7 @@ Alternatively export `CF_API_TOKEN` and `CF_ZONE_ID` and run `python3 enforcer.p
 `THRESHOLD=100` in `.env` to ban at 101 or more 404s in a minute. Rebuild/restart
 the Docker container with `sudo ./deploy/docker.sh up` after changing `.env`.
 Existing bans retain their original expiry when the threshold changes.
+The sequence.json threshold is fixed at 10 and is independent of `THRESHOLD`.
 
 `ALLOWLIST` accepts comma-separated IP addresses or CIDRs (IPv4 or IPv6).
 Adding an active banned IP to the allowlist removes its managed ban on the next
@@ -109,10 +117,14 @@ buffer. This checks individual minute buckets, not a 20-minute average or a
 rolling 60-second window. Scheduled runs inspect contiguous windows under normal
 operation; missed runs and records arriving more than two minutes late are not
 backfilled. Detection may take roughly 22 minutes after a threshold crossing.
-Only 404s returned to the visitor by Cloudflare count, including cached 404s.
+The 404 check counts only 404s returned to the visitor by Cloudflare, including
+cached 404s. The sequence.json check counts all visitor requests to the exact
+path `/ephemeral/sequence.json`, including successful and cached responses.
+Counts are evaluated separately for each check; requests in different minute
+buckets are not added together.
 
 Cloudflare adaptive analytics may return estimates. Both actual runs and dry
-runs include sampled counts automatically: a reported count above `THRESHOLD` qualifies,
+runs include sampled counts automatically: a reported count above the applicable threshold qualifies,
 even when it is estimated. Actual counts can be higher or lower. Dry runs use
 the same selection policy but do not modify Cloudflare. Exact, complete detection
 at high volume requires a raw-log data source instead. Dataset/field access
@@ -135,7 +147,7 @@ or delete the managed rule in Cloudflare.
 The rule has Cloudflare's 4,096-character expression limit. Entries sharing an
 expiry are grouped to save space. If capacity is exceeded, the entire update
 fails without changing existing bans. Analytics results are sorted by count;
-if 10,000 rows are returned and the last is still above threshold, the run also
+if either query returns 10,000 rows and the last is still above its threshold, the run also
 fails rather than silently omit qualifying IPs. API failures exit nonzero and
 are retried by the next scheduled run. Already-published bans still expire.
 For larger ban volumes this design needs multiple managed rules or another
