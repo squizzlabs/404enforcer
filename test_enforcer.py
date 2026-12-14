@@ -5,11 +5,56 @@ from unittest.mock import Mock, patch
 import enforcer as e
 
 
-def row(ip, count, minute='2026-12-03T12:00:00Z'):
-    return {'count': count, 'dimensions': {'clientIP': ip, 'datetimeMinute': minute}}
+def row(ip, count, minute='2026-12-03T12:00:00Z', lower=None):
+    return {'count': count, 'dimensions': {'clientIP': ip, 'datetimeMinute': minute},
+            'confidence': {'count': {'estimate': count, 'lower': count if lower is None else lower,
+                                     'upper': count + 100, 'sampleSize': 10}}}
 
 
 class EnforcementTests(unittest.TestCase):
+    def test_404_requires_lower_bound_strictly_above_threshold(self):
+        api = self.api(errors=[row('192.0.2.1', 60, lower=18),
+                               row('192.0.2.2', 80, lower=50),
+                               row('192.0.2.3', 80, lower='50.01')])
+        with self.assertLogs(level='INFO') as logs:
+            e.enforce(api, now=1000)
+        self.assertEqual(e.parse_bans(api.request.call_args.args[2]['expression']),
+                         {'192.0.2.3': 4600})
+        self.assertIn('"lower": "50.01"', '\n'.join(logs.output))
+        self.assertIn('"trigger": "404"', '\n'.join(logs.output))
+
+    def test_invalid_confidence_never_falls_back_to_count(self):
+        valid = row('192.0.2.1', 100)['confidence']['count']
+        cases = [None, {}, {'count': None}, {'count': {}},
+                 *[{'count': {**valid, 'lower': value}}
+                   for value in (None, True, 'bad', 'NaN', 'Infinity', 101)],
+                 {'count': {**valid, 'sampleSize': 0}},
+                 {'count': {**valid, 'upper': 99}}]
+        for confidence in cases:
+            with self.subTest(confidence=confidence):
+                entry = row('192.0.2.1', 100)
+                entry['confidence'] = confidence
+                api = self.api(errors=[entry])
+                with self.assertLogs(level='WARNING'):
+                    e.enforce(api, now=1000)
+                api.request.assert_not_called()
+        entry = row('192.0.2.1', 100)
+        del entry['confidence']
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(e.candidates([entry]), {})
+
+    def test_404_minutes_are_not_combined_and_threshold_is_configurable(self):
+        entries = [row('192.0.2.1', 100, lower=40),
+                   row('192.0.2.1', 100, minute='2026-12-03T12:01:00Z', lower=40)]
+        self.assertEqual(e.candidates(entries), {})
+        with patch.object(e, 'THRESHOLD', 30):
+            self.assertEqual(set(e.candidates(entries)), {'192.0.2.1'})
+
+    def test_only_404_query_requests_confidence(self):
+        self.assertIn('confidence(level: 0.99)', e.QUERY)
+        self.assertIn('estimate lower upper sampleSize', e.QUERY)
+        self.assertNotIn('confidence(', e.SEQUENCE_QUERY)
+
     def api(self, errors=(), sequence=(), bans=None):
         api = Mock(base='/zones/test')
         rules = [] if bans is None else [{

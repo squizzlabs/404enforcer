@@ -5,6 +5,7 @@ import fcntl
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -38,6 +39,9 @@ QUERY = '''query Errors($zone: string, $host: string, $start: Time, $end: Time) 
 }'''
 SEQUENCE_QUERY = QUERY.replace('query Errors(', 'query Sequence(').replace(
     'edgeResponseStatus: 404', 'clientRequestPath: "/ephemeral/sequence.json"')
+QUERY = QUERY.replace('count avg', '''count
+      confidence(level: 0.99) { count { estimate lower upper sampleSize } }
+      avg''')
 
 
 class Cloudflare:
@@ -80,15 +84,42 @@ class Cloudflare:
         return self.request('GET', self.base + '/rulesets/phases/http_request_firewall_custom/entrypoint')['result']
 
 
-def candidates(rows, allowlist=(), threshold=None):
+def candidates(rows, allowlist=(), threshold=None, use_lower_bound=True):
     threshold = THRESHOLD if threshold is None else threshold
-    result = set()
+    result = {}
+    invalid = 0
     for row in rows:
         if row['count'] <= threshold:
             continue
+        confidence = None
+        if use_lower_bound:
+            try:
+                confidence = row['confidence']['count']
+                values = [confidence[k] for k in ('lower', 'estimate', 'upper', 'sampleSize')]
+                if any(isinstance(v, bool) for v in values):
+                    raise ValueError('Boolean confidence value')
+                lower, estimate, upper, sample_size = map(float, values)
+                if (not all(math.isfinite(v) for v in (lower, estimate, upper, sample_size))
+                        or not lower <= estimate <= upper or estimate < 0
+                        or sample_size <= 0 or not sample_size.is_integer()):
+                    raise ValueError('Invalid confidence interval')
+            except (KeyError, TypeError, ValueError, OverflowError):
+                invalid += 1
+                continue
+            if lower <= threshold:
+                continue
         ip = ipaddress.ip_address(row['dimensions']['clientIP'])
         if not any(ip in network for network in allowlist):
-            result.add(str(ip))
+            result.setdefault(str(ip), {
+                'trigger': '404' if use_lower_bound else 'sequence',
+                'minute': row['dimensions']['datetimeMinute'],
+                'count': row['count'], 'threshold': threshold,
+                'confidenceLevel': 0.99 if use_lower_bound else None,
+                'confidence': confidence,
+                'sampleInterval': row.get('avg', {}).get('sampleInterval'),
+            })
+    if invalid:
+        logging.warning('Skipped %d above-threshold 404 rows with missing or invalid confidence data', invalid)
     return result
 
 
@@ -134,13 +165,15 @@ def enforce(api, dry_run=False, allowlist=(), now=None):
     offenders = candidates(api.rows(now), allowlist)
     offenders.update(candidates(
         api.rows(now, query=SEQUENCE_QUERY, threshold=SEQUENCE_THRESHOLD),
-        allowlist, threshold=SEQUENCE_THRESHOLD))
+        allowlist, threshold=SEQUENCE_THRESHOLD, use_lower_bound=False))
     # Start the hour just before publishing, not before potentially slow analytics.
     expiry = (int(time.time()) if supplied_now is None else supplied_now) + 3600
     for ip in offenders:
         if ip not in bans:
             bans[ip] = expiry
-            logging.info('%sban %s until %s', 'Would ' if dry_run else 'Planning ', ip, expiry)
+            logging.info('%sban %s until %s evidence=%s',
+                         'Would ' if dry_run else 'Planning ', ip, expiry,
+                         json.dumps(offenders[ip], sort_keys=True))
     value = expression(bans)
     response_matches = rule and rule.get('action_parameters', {}).get('response') == BLOCK_RESPONSE
     if (rule and value == rule['expression'] and response_matches) or (not rule and not bans):

@@ -4,7 +4,8 @@ Checks Cloudflare analytics for **r2z2.zkillboard.com** every **20 minutes**.
 An IP is blocked on that hostname for **one hour** if either limit is exceeded
 in any one-minute UTC bucket:
 
-- **More than `THRESHOLD` edge HTTP 404 responses** (default: **50**).
+- **The 99% confidence lower bound for edge HTTP 404 responses exceeds
+  `THRESHOLD`** (default: **50**).
 - **More than 10 requests to `/ephemeral/sequence.json`**, regardless of response
   status or HTTP method. Query strings do not affect path matching.
 
@@ -100,7 +101,8 @@ rotation for `enforcer.log`. For another path, edit both deployment files.
 Alternatively export `CF_API_TOKEN` and `CF_ZONE_ID` and run `python3 enforcer.py`.
 
 `THRESHOLD` is a positive integer, defaulting to `50`. For example, set
-`THRESHOLD=100` in `.env` to ban at 101 or more 404s in a minute. Rebuild/restart
+`THRESHOLD=100` in `.env` to require a 404 confidence lower bound strictly above
+100 in a minute. Rebuild/restart
 the Docker container with `sudo ./deploy/docker.sh up` after changing `.env`.
 Existing bans retain their original expiry when the threshold changes.
 The sequence.json threshold is fixed at 10 and is independent of `THRESHOLD`.
@@ -123,12 +125,22 @@ path `/ephemeral/sequence.json`, including successful and cached responses.
 Counts are evaluated separately for each check; requests in different minute
 buckets are not added together.
 
-Cloudflare adaptive analytics may return estimates. Both actual runs and dry
-runs include sampled counts automatically: a reported count above the applicable threshold qualifies,
-even when it is estimated. Actual counts can be higher or lower. Dry runs use
-the same selection policy but do not modify Cloudflare. Exact, complete detection
-at high volume requires a raw-log data source instead. Dataset/field access
-depends on your Cloudflare entitlements.
+Cloudflare adaptive analytics may return estimates. The 404 query requests a
+99% confidence interval and requires its lower bound to be strictly above
+`THRESHOLD`. For example, an estimate of 60 with a lower bound of 18 does not
+qualify; a lower bound of exactly 50 does not qualify at the default threshold.
+Rows with missing or invalid confidence data are skipped, with a summary warning;
+there is no fallback to the estimated count. A confidence-query API error aborts
+the run without publishing changes. The sequence.json check still uses the
+reported count above 10.
+
+This reduces false positives but does not make sampled analytics exact and may
+miss offenders near the threshold. Dry runs use the same selection policy but
+do not modify Cloudflare. New ban logs include the qualifying minute, trigger,
+count, threshold, confidence bounds and sample size when applicable, and sampling
+interval. These are aggregate decision records, not individual request logs.
+Existing bans retain their original expiry. Dataset/field access depends on your
+Cloudflare entitlements.
 
 Every ban expression includes `http.host eq "r2z2.zkillboard.com"`, the client IP,
 and `http.request.timestamp.sec lt <expiry>`. The expiry is set to one hour from
