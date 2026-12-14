@@ -18,8 +18,8 @@ class EnforcementTests(unittest.TestCase):
                                row('192.0.2.3', 80, lower='50.01')])
         with self.assertLogs(level='INFO') as logs:
             e.enforce(api, now=1000)
-        self.assertEqual(e.parse_bans(api.request.call_args.args[2]['expression']),
-                         {'192.0.2.3': 4600})
+        self.assertEqual(api.request.call_args.args[2]['expression'],
+                         e.expression({'192.0.2.3'}))
         self.assertIn('"lower": "50.01"', '\n'.join(logs.output))
         self.assertIn('"trigger": "404"', '\n'.join(logs.output))
 
@@ -77,20 +77,19 @@ class EnforcementTests(unittest.TestCase):
                                  row('192.0.2.3', 6, '2026-12-03T12:01:00Z')])
         e.enforce(api, now=1000)
         body = api.request.call_args.args[2]
-        self.assertEqual(e.parse_bans(body['expression']), {'192.0.2.2': 4600})
+        self.assertEqual(body['expression'], e.expression({'192.0.2.2'}))
         api.rows.assert_any_call(1000, query=e.SEQUENCE_QUERY, threshold=10)
 
-    def test_separate_bans_allowlist_and_existing_expiry(self):
+    def test_separate_bans_allowlist_and_dropping_old_bans(self):
         api = self.api(errors=[row('192.0.2.1', 51), row('192.0.2.2', 50)],
                        sequence=[row('192.0.2.1', 11), row('2001:db8::1', 11),
                                  row('192.0.2.4', 11)],
-                       bans={'192.0.2.1': 2000, '192.0.2.5': 999,
-                             '192.0.2.4': 2000})
+                       bans={'192.0.2.1', '192.0.2.5', '192.0.2.4'})
         e.enforce(api, now=1000, allowlist=[ipaddress.ip_network('192.0.2.4/32')])
         bodies = {call.args[2]['ref']: call.args[2] for call in api.request.call_args_list}
-        self.assertEqual(e.parse_bans(bodies[e.REF]['expression']), {'192.0.2.1': 2000})
-        self.assertEqual(e.parse_bans(bodies[e.SEQUENCE_REF]['expression']),
-                         {'192.0.2.1': 4600, '2001:db8::1': 4600})
+        self.assertEqual(bodies[e.REF]['expression'], e.expression({'192.0.2.1'}))
+        self.assertEqual(bodies[e.SEQUENCE_REF]['expression'],
+                         e.expression({'192.0.2.1', '2001:db8::1'}))
 
     def test_dry_run_does_not_write(self):
         api = self.api(sequence=[row('192.0.2.1', 11)])
@@ -108,7 +107,7 @@ class EnforcementTests(unittest.TestCase):
                                        ['404 responses', 'sequence.json requests']):
             body = call.args[2]
             self.assertEqual(body['ref'], ref)
-            self.assertEqual(e.parse_bans(body['expression']), {ip: 4600})
+            self.assertEqual(body['expression'], e.expression({ip}))
             self.assertIn(reason, body['action_parameters']['response']['content'])
         self.assertNotEqual(calls[0].args[2]['description'], calls[1].args[2]['description'])
 
@@ -137,15 +136,46 @@ class EnforcementTests(unittest.TestCase):
         self.assertEqual([c.args[2]['expression'] for c in api.request.call_args_list[:2]],
                          ['false', 'false'])
 
-    def test_independent_expiration_and_unchanged_rules(self):
-        api = self.api(bans={'192.0.2.1': 999}, sequence_bans={'192.0.2.1': 2000})
+    def test_independent_removal_and_unchanged_rules(self):
+        api = self.api(bans={'192.0.2.1'}, sequence_bans={'192.0.2.1'},
+                       sequence=[row('192.0.2.1', 11)])
         e.enforce(api, now=1000)
         api.request.assert_called_once()
         self.assertEqual(api.request.call_args.args[2]['ref'], e.REF)
         self.assertEqual(api.request.call_args.args[2]['expression'], 'false')
-        api = self.api(bans={'192.0.2.1': 2000}, sequence_bans={'192.0.2.1': 3000})
+        api = self.api(bans={'192.0.2.1'}, sequence_bans={'192.0.2.1'},
+                       errors=[row('192.0.2.1', 80)], sequence=[row('192.0.2.1', 11)])
         e.enforce(api, now=1000)
         api.request.assert_not_called()
+
+    def test_simple_expression_and_replacement_of_timestamp_expression(self):
+        self.assertEqual(e.expression(['2001:db8::1', '192.0.2.1', '192.0.2.1']),
+                         f'(http.host eq "{e.HOST}" and ip.src in {{192.0.2.1 2001:db8::1}})')
+        api = self.api(errors=[row('192.0.2.2', 80)])
+        api.ruleset.return_value['rules'][0]['expression'] = (
+            f'(http.host eq "{e.HOST}" and ((ip.src in {{192.0.2.1}} '
+            'and http.request.timestamp.sec lt 2000)))')
+        e.enforce(api, now=1000)
+        api.request.assert_called_once()
+        self.assertEqual(api.request.call_args.args[2]['expression'], e.expression({'192.0.2.2'}))
+
+    def test_uncertain_existing_404_ban_is_removed(self):
+        api = self.api(bans={'192.0.2.1'}, errors=[row('192.0.2.1', 80, lower=19)])
+        e.enforce(api, now=1000)
+        self.assertEqual(api.request.call_args.args[2]['expression'], 'false')
+
+    def test_queries_last_hour_with_two_minute_buffer(self):
+        from datetime import datetime
+        api = e.Cloudflare('unused', 'test')
+        api.request = Mock(return_value={'data': {'viewer': {'zones': [
+            {'httpRequestsAdaptiveGroups': []}]}}})
+        for query in (e.QUERY, e.SEQUENCE_QUERY):
+            api.rows(10000, query=query)
+            variables = api.request.call_args.args[2]['variables']
+            start = datetime.fromisoformat(variables['start']).timestamp()
+            end = datetime.fromisoformat(variables['end']).timestamp()
+            self.assertEqual(end, 9840)
+            self.assertEqual(end - start, 3600)
 
     def test_invalid_second_rule_or_expression_prevents_all_writes(self):
         api = self.api(errors=[row('192.0.2.1', 80)])

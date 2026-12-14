@@ -1,8 +1,8 @@
 # 404enforcer
 
 Checks Cloudflare analytics for **r2z2.zkillboard.com** every **20 minutes**.
-An IP is blocked on that hostname for **one hour** if either limit is exceeded
-in any one-minute UTC bucket:
+Each run replaces the ban lists with IPs exceeding either limit in any
+one-minute UTC bucket within the **last 60 complete minutes**, ending two minutes ago:
 
 - **The 99% confidence lower bound for edge HTTP 404 responses exceeds
   `THRESHOLD`** (default: **50**).
@@ -10,7 +10,7 @@ in any one-minute UTC bucket:
   status or HTTP method. Query strings do not affect path matching.
 
 Other hostnames are unaffected. Each check has its own managed WAF rule and
-independent ban expiries; both use the same allowlist. The rules are named
+independent ban lists; both use the same allowlist. The rules are named
 `404enforcer: 404 bans - r2z2.zkillboard.com` and
 `404enforcer: sequence.json bans - r2z2.zkillboard.com`.
 An IP can appear in both rules if it qualifies for both. Either ban blocks all
@@ -19,7 +19,7 @@ Uses Python 3.10+ standard library on Linux.
 
 Blocked requests receive HTTP 429 with a JSON message explaining the excessive
 404 responses or sequence.json requests specifically for the matching rule,
-asking the client to retry in one hour, and linking to the
+asking the client to retry later, and linking to the
 [R2Z2 API documentation](https://zkillboard.com/api/docs/). This is a fixed
 message, not a countdown. The response is configured on our managed rules only
 and is applied on the next successful enforcement run (including existing rules).
@@ -88,12 +88,11 @@ starts a new cadence and an immediate check.
 Credentials are injected at runtime from `.env`; they are excluded from the
 Docker build context. The container runs as a non-root user with a read-only
 filesystem and a temporary directory for its lock. No persistent volume is
-needed because ban state and expiry live in Cloudflare. Docker logs rotate at
+needed because each run rebuilds the ban lists from analytics. Docker logs rotate at
 10 MB with three files retained.
 
-Stopping the container leaves
-published bans to expire at their original deadlines; disable/delete the managed
-WAF rules to lift them immediately.
+Stopping the container leaves published bans active until a later successful
+run updates them. Disable/delete the managed WAF rules to lift them immediately.
 
 `compose.yaml` remains available as an optional alternative on machines that
 already have Compose and Buildx installed. Do not run both launchers at once.
@@ -112,7 +111,7 @@ Alternatively export `CF_API_TOKEN` and `CF_ZONE_ID` and run `python3 enforcer.p
 `THRESHOLD=100` in `.env` to require a 404 confidence lower bound strictly above
 100 in a minute. Rebuild/restart
 the Docker container with `sudo ./deploy/docker.sh up` after changing `.env`.
-Existing bans retain their original expiry when the threshold changes.
+The next successful run reevaluates every ban using the configured threshold.
 The sequence.json threshold is fixed at 10 and is independent of `THRESHOLD`.
 
 `ALLOWLIST` accepts comma-separated IP addresses or CIDRs (IPv4 or IPv6).
@@ -120,16 +119,16 @@ Adding an active banned IP to the allowlist removes its managed ban on the next
 successful run. Run only one scheduled instance (Docker or cron); the lock does
 not coordinate separate containers or machines. Never commit credentials.
 
-## Counting and expiration
+## Counting and ban updates
 
-Each run queries the previous 20 complete minutes with a two-minute ingestion
-buffer. This checks individual minute buckets, not a 20-minute average or a
-rolling 60-second window. Scheduled runs inspect contiguous windows under normal
-operation; missed runs and records arriving more than two minutes late are not
-backfilled. Detection may take roughly 22 minutes after a threshold crossing.
+Each run queries the previous 60 complete minutes with a two-minute ingestion
+buffer. This checks individual minute buckets, not an hourly total or a rolling
+60-second window. Checks run every 20 minutes, so the analytics windows overlap.
+Late data can be picked up on a later run while still within that window.
+Detection normally takes up to roughly 22 minutes after a qualifying minute.
 The 404 check counts only 404s returned to the visitor by Cloudflare, including
 cached 404s. The sequence.json check counts all visitor requests to the exact
-path `/ephemeral/sequence.json`, including successful and cached responses.
+path `/ephemeral/sequence.json`, including successful, cached, and blocked responses.
 Counts are evaluated separately for each check; requests in different minute
 buckets are not added together.
 
@@ -144,41 +143,43 @@ reported count above 10.
 
 This reduces false positives but does not make sampled analytics exact and may
 miss offenders near the threshold. Dry runs use the same selection policy but
-do not modify Cloudflare. New ban logs include the qualifying minute, trigger,
+do not modify Cloudflare. Ban decision logs include the qualifying minute, trigger,
 count, threshold, confidence bounds and sample size when applicable, and sampling
 interval. These are aggregate decision records, not individual request logs.
-Existing bans retain their original expiry. Dataset/field access depends on your
-Cloudflare entitlements.
+Dataset/field access depends on your Cloudflare entitlements.
 
-Every ban expression includes `http.host eq "r2z2.zkillboard.com"`, the client IP,
-and `http.request.timestamp.sec lt <expiry>`. The expiry is set to one hour from
-preparing the update; API latency/propagation can slightly shorten effective
-blocking. Cloudflare stops matching at expiry even if this program goes offline.
-No separate cleanup job is needed. Expired entries are removed on the next
-successful run, and an empty rule becomes `false`. Active bans in each rule are not extended;
-an IP can receive another ban for later qualifying traffic.
+Each expression contains only the hostname and an IP set, for example:
 
-Each managed expression is the durable state, so a lost API response does not
-lose expiry information. Do not manually edit the managed rules; unexpected
-expressions, disabled rules, or changed actions cause the job to fail rather than
-overwrite the change. To stop enforcement, stop the container or remove the cron entry, and disable
-or delete the managed rules in Cloudflare.
+```text
+(http.host eq "r2z2.zkillboard.com" and ip.src in {192.0.2.1 2001:db8::1})
+```
 
-Each rule has Cloudflare's 4,096-character expression limit. Entries sharing an
-expiry are grouped to save space. Both analytics queries and both planned
+Every successful run replaces each list with its currently qualifying IPs and
+removes any that no longer qualify. An empty list becomes `false`. There are no
+per-IP expiry timestamps or separate expiry files. Under normal scheduling, an
+IP drops out roughly 62–82 minutes after its last qualifying minute, including
+the ingestion buffer and check cadence. Repeated qualifying sequence.json
+requests can keep an IP banned, including requests that receive a block response.
+
+The program owns the expressions of its two managed rules and rewrites them
+from analytics, including any existing timestamp-based expressions. Disabled
+rules or changed actions cause the job to fail rather than overwrite the change.
+Unrelated rules are untouched. To stop enforcement, stop the container or remove
+the cron entry, and disable or delete the managed rules in Cloudflare.
+
+Each rule has Cloudflare's 4,096-character expression limit. All IPs share one set. Both analytics queries and both planned
 expressions are validated before any writes. If capacity is exceeded, the run
 fails without changing existing bans. Rule writes are separate API calls, so an
 API failure can leave the first rule updated; the next run reconciles both.
 Analytics results are sorted by count;
 if either query returns 10,000 rows and the last is still above its threshold, the run also
 fails rather than silently omit qualifying IPs. API failures exit nonzero and
-are retried by the next scheduled run. Already-published bans still expire.
+are retried by the next scheduled run. Already-published bans remain active until successfully updated or manually removed.
 For larger ban volumes this design needs multiple managed rules or another
 storage/enforcement mechanism.
 
 ## Cloudflare references
 
 - [Analytics sampling](https://developers.cloudflare.com/analytics/graphql-api/sampling/)
-- [Request timestamp field](https://developers.cloudflare.com/ruleset-engine/rules-language/fields/reference/http.request.timestamp.sec/)
 - [Add a custom rule](https://developers.cloudflare.com/ruleset-engine/rulesets-api/add-rule/)
 - [Update a custom rule](https://developers.cloudflare.com/ruleset-engine/rulesets-api/update-rule/)

@@ -29,7 +29,7 @@ def block_response(reason):
         'content': json.dumps({
             'error': 'temporarily_blocked',
             'message': f'Your IP has been temporarily blocked for excessive {reason}. '
-                       'Please retry in one hour and review the R2Z2 documentation before resuming requests.',
+                       'Please retry later and review the R2Z2 documentation before resuming requests.',
             'documentation': 'https://zkillboard.com/api/docs/',
         }),
     }
@@ -79,7 +79,7 @@ class Cloudflare:
         end = int(now // 60) * 60 - 120
         stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
         data = self.request('POST', '/graphql', {'query': query, 'variables': {
-            'zone': self.zone, 'host': HOST, 'start': stamp(end - 1200), 'end': stamp(end)}})
+            'zone': self.zone, 'host': HOST, 'start': stamp(end - 3600), 'end': stamp(end)}})
         zones = data['data']['viewer']['zones']
         if len(zones) != 1:
             raise RuntimeError('Expected one accessible Cloudflare zone')
@@ -134,27 +134,11 @@ def candidates(rows, allowlist=(), threshold=None, use_lower_bound=True):
 def expression(bans):
     if not bans:
         return 'false'
-    groups = {}
-    for ip, expiry in bans.items():
-        groups.setdefault(expiry, []).append(str(ipaddress.ip_address(ip)))
-    clauses = [f'(ip.src in {{{" ".join(sorted(ips))}}} and http.request.timestamp.sec lt {expiry})'
-               for expiry, ips in sorted(groups.items())]
-    value = f'(http.host eq "{HOST}" and ({" or ".join(clauses)}))'
+    ips = sorted({str(ipaddress.ip_address(ip)) for ip in bans})
+    value = f'(http.host eq "{HOST}" and ip.src in {{{" ".join(ips)}}})'
     if len(value) > 4096:
         raise RuntimeError('Managed rule exceeds Cloudflare 4096-character limit; no changes made')
     return value
-
-
-def parse_bans(value):
-    if value == 'false':
-        return {}
-    bans = {}
-    for ips, expiry in re.findall(r'\(ip\.src in \{([^}]+)\} and http\.request\.timestamp\.sec lt (\d+)\)', value):
-        for ip in ips.split():
-            bans[str(ipaddress.ip_address(ip))] = int(expiry)
-    if not bans or expression(bans) != value:
-        raise RuntimeError('Managed rule was edited externally; refusing to overwrite it')
-    return bans
 
 
 def managed_rule(ruleset, ref):
@@ -165,32 +149,25 @@ def managed_rule(ruleset, ref):
     if rule:
         if rule['action'] != 'block' or not rule.get('enabled', True):
             raise RuntimeError(f'Managed rule disabled or action changed: {ref}; refusing to overwrite')
-        parse_bans(rule['expression'])
     return rule
 
 
-def plan_rule(rule, ref, reason, response, offenders, allowlist, now, expiry, dry_run):
-    old = parse_bans(rule['expression']) if rule else {}
-    bans = {ip: deadline for ip, deadline in old.items() if deadline > now
-            and not any(ipaddress.ip_address(ip) in net for net in allowlist)}
+def plan_rule(rule, ref, reason, response, offenders, dry_run):
     for ip, evidence in offenders.items():
-        if ip not in bans:
-            bans[ip] = expiry
-            logging.info('%sban %s until %s rule=%s evidence=%s',
-                         'Would ' if dry_run else 'Planning ', ip, expiry, ref,
-                         json.dumps(evidence, sort_keys=True))
-    body = {'ref': ref, 'action': 'block', 'expression': expression(bans),
+        logging.info('%sban %s rule=%s evidence=%s',
+                     'Would keep ' if dry_run else 'Planning to keep ', ip, ref,
+                     json.dumps(evidence, sort_keys=True))
+    body = {'ref': ref, 'action': 'block', 'expression': expression(offenders),
             'description': f'404enforcer: {reason} - {HOST}',
             'enabled': True, 'action_parameters': {'response': response}}
     if rule and all(rule.get(key) == value for key, value in body.items()):
         logging.info('No rule changes needed: %s', ref)
         return None
-    logging.info('%s%s: %d active bans', 'Would update ' if dry_run else 'Updating ', ref, len(bans))
+    logging.info('%s%s: %d active bans', 'Would update ' if dry_run else 'Updating ', ref, len(offenders))
     return body
 
 
 def enforce(api, dry_run=False, allowlist=(), now=None):
-    supplied_now = now
     now = int(time.time()) if now is None else now
     ruleset = api.ruleset()
     rule = managed_rule(ruleset, REF)
@@ -200,13 +177,12 @@ def enforce(api, dry_run=False, allowlist=(), now=None):
     sequence_offenders = candidates(
         api.rows(now, query=SEQUENCE_QUERY, threshold=SEQUENCE_THRESHOLD),
         allowlist, threshold=SEQUENCE_THRESHOLD, use_lower_bound=False)
-    expiry = (int(time.time()) if supplied_now is None else supplied_now) + 3600
     plans = [
         (rule, plan_rule(rule, REF, '404 bans', BLOCK_RESPONSE, offenders,
-                         allowlist, now, expiry, dry_run)),
+                         dry_run)),
         (sequence_rule, plan_rule(sequence_rule, SEQUENCE_REF, 'sequence.json bans',
                                   SEQUENCE_BLOCK_RESPONSE, sequence_offenders,
-                                  allowlist, now, expiry, dry_run)),
+                                  dry_run)),
     ]
     path = api.base + '/rulesets/' + ruleset['id'] + '/rules'
     if not dry_run:
