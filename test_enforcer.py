@@ -55,14 +55,19 @@ class EnforcementTests(unittest.TestCase):
         self.assertIn('estimate lower upper sampleSize', e.QUERY)
         self.assertNotIn('confidence(', e.SEQUENCE_QUERY)
 
-    def api(self, errors=(), sequence=(), bans=None):
+    def rule(self, ref, bans=None):
+        sequence = ref == e.SEQUENCE_REF
+        return {
+            'id': ref, 'ref': ref, 'action': 'block', 'enabled': True,
+            'expression': e.expression(bans or {}),
+            'description': f'404enforcer: {"sequence.json bans" if sequence else "404 bans"} - {e.HOST}',
+            'action_parameters': {'response': e.SEQUENCE_BLOCK_RESPONSE if sequence else e.BLOCK_RESPONSE},
+        }
+
+    def api(self, errors=(), sequence=(), bans=None, sequence_bans=None):
         api = Mock(base='/zones/test')
-        rules = [] if bans is None else [{
-            'id': 'rule', 'ref': e.REF, 'action': 'block', 'enabled': True,
-            'expression': e.expression(bans),
-            'action_parameters': {'response': e.BLOCK_RESPONSE},
-        }]
-        api.ruleset.return_value = {'id': 'ruleset', 'rules': rules}
+        api.ruleset.return_value = {'id': 'ruleset', 'rules': [
+            self.rule(e.REF, bans), self.rule(e.SEQUENCE_REF, sequence_bans)]}
         api.rows.side_effect = [errors, sequence]
         return api
 
@@ -75,19 +80,83 @@ class EnforcementTests(unittest.TestCase):
         self.assertEqual(e.parse_bans(body['expression']), {'192.0.2.2': 4600})
         api.rows.assert_any_call(1000, query=e.SEQUENCE_QUERY, threshold=10)
 
-    def test_union_allowlist_and_existing_expiry(self):
+    def test_separate_bans_allowlist_and_existing_expiry(self):
         api = self.api(errors=[row('192.0.2.1', 51), row('192.0.2.2', 50)],
                        sequence=[row('192.0.2.1', 11), row('2001:db8::1', 11),
                                  row('192.0.2.4', 11)],
                        bans={'192.0.2.1': 2000, '192.0.2.5': 999,
                              '192.0.2.4': 2000})
         e.enforce(api, now=1000, allowlist=[ipaddress.ip_network('192.0.2.4/32')])
-        self.assertEqual(e.parse_bans(api.request.call_args.args[2]['expression']),
-                         {'192.0.2.1': 2000, '2001:db8::1': 4600})
+        bodies = {call.args[2]['ref']: call.args[2] for call in api.request.call_args_list}
+        self.assertEqual(e.parse_bans(bodies[e.REF]['expression']), {'192.0.2.1': 2000})
+        self.assertEqual(e.parse_bans(bodies[e.SEQUENCE_REF]['expression']),
+                         {'192.0.2.1': 4600, '2001:db8::1': 4600})
 
     def test_dry_run_does_not_write(self):
         api = self.api(sequence=[row('192.0.2.1', 11)])
         e.enforce(api, now=1000, dry_run=True)
+        api.request.assert_not_called()
+
+    def test_creates_separate_rules_and_ignores_unrelated_rules(self):
+        api = self.api(errors=[row('192.0.2.1', 80)], sequence=[row('192.0.2.2', 11)])
+        api.ruleset.return_value['rules'] = [{'ref': 'unrelated'}]
+        e.enforce(api, now=1000)
+        calls = api.request.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ['POST', 'POST'])
+        for call, ref, ip, reason in zip(calls[:2], [e.REF, e.SEQUENCE_REF],
+                                       ['192.0.2.1', '192.0.2.2'],
+                                       ['404 responses', 'sequence.json requests']):
+            body = call.args[2]
+            self.assertEqual(body['ref'], ref)
+            self.assertEqual(e.parse_bans(body['expression']), {ip: 4600})
+            self.assertIn(reason, body['action_parameters']['response']['content'])
+        self.assertNotEqual(calls[0].args[2]['description'], calls[1].args[2]['description'])
+
+    def test_partial_write_retry_reuses_existing_rule(self):
+        api = self.api()
+        api.ruleset.return_value['rules'] = []
+        api.request.side_effect = [None, RuntimeError('write failed')]
+        with self.assertRaisesRegex(RuntimeError, 'write failed'):
+            e.enforce(api, now=1000)
+        self.assertEqual([c.args[0] for c in api.request.call_args_list], ['POST', 'POST'])
+        # Simulate the successful first creation being discovered on retry.
+        api.ruleset.return_value['rules'].append(self.rule(e.REF))
+        api.rows.side_effect = [[], []]
+        api.request.reset_mock(side_effect=True)
+        e.enforce(api, now=1000)
+        self.assertEqual([c.args[0] for c in api.request.call_args_list], ['POST'])
+        self.assertEqual(api.request.call_args_list[0].args[2]['ref'], e.SEQUENCE_REF)
+
+    def test_dry_run_and_creation_of_empty_rules(self):
+        api = self.api()
+        api.ruleset.return_value['rules'] = []
+        e.enforce(api, now=1000, dry_run=True)
+        api.request.assert_not_called()
+        api.rows.side_effect = [[], []]
+        e.enforce(api, now=1000)
+        self.assertEqual([c.args[2]['expression'] for c in api.request.call_args_list[:2]],
+                         ['false', 'false'])
+
+    def test_independent_expiration_and_unchanged_rules(self):
+        api = self.api(bans={'192.0.2.1': 999}, sequence_bans={'192.0.2.1': 2000})
+        e.enforce(api, now=1000)
+        api.request.assert_called_once()
+        self.assertEqual(api.request.call_args.args[2]['ref'], e.REF)
+        self.assertEqual(api.request.call_args.args[2]['expression'], 'false')
+        api = self.api(bans={'192.0.2.1': 2000}, sequence_bans={'192.0.2.1': 3000})
+        e.enforce(api, now=1000)
+        api.request.assert_not_called()
+
+    def test_invalid_second_rule_or_expression_prevents_all_writes(self):
+        api = self.api(errors=[row('192.0.2.1', 80)])
+        api.ruleset.return_value['rules'][1]['enabled'] = False
+        with self.assertRaisesRegex(RuntimeError, 'disabled'):
+            e.enforce(api, now=1000)
+        api.request.assert_not_called()
+        api = self.api(errors=[row('192.0.2.1', 80)],
+                       sequence=[row(f'2001:db8::{i:x}', 11) for i in range(1, 400)])
+        with self.assertRaisesRegex(RuntimeError, '4096'):
+            e.enforce(api, now=1000)
         api.request.assert_not_called()
 
     def test_sequence_failure_does_not_publish_partial_bans(self):

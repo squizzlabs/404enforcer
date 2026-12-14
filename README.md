@@ -9,14 +9,19 @@ in any one-minute UTC bucket:
 - **More than 10 requests to `/ephemeral/sequence.json`**, regardless of response
   status or HTTP method. Query strings do not affect path matching.
 
-Other hostnames are unaffected. Both checks share the existing managed WAF rule,
-allowlist, and ban expiry; no additional WAF rule slot is needed.
+Other hostnames are unaffected. Each check has its own managed WAF rule and
+independent ban expiries; both use the same allowlist. The rules are named
+`404enforcer: 404 bans - r2z2.zkillboard.com` and
+`404enforcer: sequence.json bans - r2z2.zkillboard.com`.
+An IP can appear in both rules if it qualifies for both. Either ban blocks all
+requests from that IP to this hostname, not just the offending path.
 Uses Python 3.10+ standard library on Linux.
 
 Blocked requests receive HTTP 429 with a JSON message explaining the excessive
-404 responses or sequence.json requests, asking the client to retry in one hour, and linking to the
+404 responses or sequence.json requests specifically for the matching rule,
+asking the client to retry in one hour, and linking to the
 [R2Z2 API documentation](https://zkillboard.com/api/docs/). This is a fixed
-message, not a countdown. The response is configured on our managed rule only
+message, not a countdown. The response is configured on our managed rules only
 and is applied on the next successful enforcement run (including existing rules).
 
 ## Cloudflare setup
@@ -24,7 +29,7 @@ and is applied on the next successful enforcement run (including existing rules)
 1. Create a Cloudflare API token scoped to the `zkillboard.com` zone with
    **Zone / Analytics / Read** and **Zone / Zone WAF / Edit** permissions.
    The token must be able to query `httpRequestsAdaptiveGroups` including
-   `clientIP`, `datetimeMinute`, and `avg.sampleInterval`, and filter on
+   `clientIP`, `datetimeMinute`, `avg.sampleInterval`, and `confidence(level: 0.99)`, and filter on
    `clientRequestPath` for your zone.
 2. Ensure the zone has a custom WAF entry point ruleset. If you already have
    custom WAF rules, it exists. For a zone with none, create an empty entry point
@@ -37,10 +42,13 @@ and is applied on the next successful enforcement run (including existing rules)
      --data '{"name":"Custom WAF rules","kind":"zone","phase":"http_request_firewall_custom","rules":[]}'
    ```
 
-   One available custom-rule slot is required. The first enforcement run with
-   offenders creates a rule with ref `enforcer404_r2z2_v1`; subsequent runs patch
-   only that rule. Existing rules are preserved. Earlier terminating/skip rules
-   can prevent this rule from running; review the rule order in your WAF.
+   Two custom-rule slots are required. The first successful enforcement run
+   creates rules with refs `enforcer404_r2z2_v2` and `enforcer_sequence_r2z2_v1`,
+   even when there are no offenders (the expression is `false`). Subsequent
+   runs patch those rules. Unrelated rules are preserved. Earlier terminating/skip
+   rules can prevent these rules from running; review the rule order in your WAF.
+   If an IP is in both ban lists, the first matching block rule supplies the response.
+
 ## Run with Docker (recommended)
 
 This launcher uses your existing Docker Engine directly. Compose and Buildx
@@ -83,9 +91,9 @@ filesystem and a temporary directory for its lock. No persistent volume is
 needed because ban state and expiry live in Cloudflare. Docker logs rotate at
 10 MB with three files retained.
 
-Sampled estimates are included automatically. Stopping the container leaves
+Stopping the container leaves
 published bans to expire at their original deadlines; disable/delete the managed
-WAF rule to lift them immediately.
+WAF rules to lift them immediately.
 
 `compose.yaml` remains available as an optional alternative on machines that
 already have Compose and Buildx installed. Do not run both launchers at once.
@@ -147,18 +155,21 @@ and `http.request.timestamp.sec lt <expiry>`. The expiry is set to one hour from
 preparing the update; API latency/propagation can slightly shorten effective
 blocking. Cloudflare stops matching at expiry even if this program goes offline.
 No separate cleanup job is needed. Expired entries are removed on the next
-successful run, and an empty rule becomes `false`. Active bans are not extended;
+successful run, and an empty rule becomes `false`. Active bans in each rule are not extended;
 an IP can receive another ban for later qualifying traffic.
 
-The managed expression is the durable state, so a lost API response does not
-lose expiry information. Do not manually edit the managed rule; unexpected
+Each managed expression is the durable state, so a lost API response does not
+lose expiry information. Do not manually edit the managed rules; unexpected
 expressions, disabled rules, or changed actions cause the job to fail rather than
 overwrite the change. To stop enforcement, stop the container or remove the cron entry, and disable
-or delete the managed rule in Cloudflare.
+or delete the managed rules in Cloudflare.
 
-The rule has Cloudflare's 4,096-character expression limit. Entries sharing an
-expiry are grouped to save space. If capacity is exceeded, the entire update
-fails without changing existing bans. Analytics results are sorted by count;
+Each rule has Cloudflare's 4,096-character expression limit. Entries sharing an
+expiry are grouped to save space. Both analytics queries and both planned
+expressions are validated before any writes. If capacity is exceeded, the run
+fails without changing existing bans. Rule writes are separate API calls, so an
+API failure can leave the first rule updated; the next run reconciles both.
+Analytics results are sorted by count;
 if either query returns 10,000 rows and the last is still above its threshold, the run also
 fails rather than silently omit qualifying IPs. API failures exit nonzero and
 are retried by the next scheduled run. Already-published bans still expire.

@@ -15,20 +15,28 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 HOST = 'r2z2.zkillboard.com'
-REF = 'enforcer404_r2z2_v1'
+REF = 'enforcer404_r2z2_v2'
+SEQUENCE_REF = 'enforcer_sequence_r2z2_v1'
 LIMIT = 10000
 THRESHOLD = 50
 SEQUENCE_THRESHOLD = 10
-BLOCK_RESPONSE = {
-    'status_code': 429,
-    'content_type': 'application/json',
-    'content': json.dumps({
-        'error': 'temporarily_blocked',
-        'message': 'Your IP has been temporarily blocked for excessive 404 responses or sequence.json requests. '
-                   'Please retry in one hour and review the R2Z2 documentation before resuming requests.',
-        'documentation': 'https://zkillboard.com/api/docs/',
-    }),
-}
+
+
+def block_response(reason):
+    return {
+        'status_code': 429,
+        'content_type': 'application/json',
+        'content': json.dumps({
+            'error': 'temporarily_blocked',
+            'message': f'Your IP has been temporarily blocked for excessive {reason}. '
+                       'Please retry in one hour and review the R2Z2 documentation before resuming requests.',
+            'documentation': 'https://zkillboard.com/api/docs/',
+        }),
+    }
+
+
+BLOCK_RESPONSE = block_response('404 responses')
+SEQUENCE_BLOCK_RESPONSE = block_response('sequence.json requests')
 QUERY = '''query Errors($zone: string, $host: string, $start: Time, $end: Time) {
   viewer { zones(filter: {zoneTag: $zone}) {
     httpRequestsAdaptiveGroups(limit: 10000, orderBy: [count_DESC], filter: {
@@ -149,47 +157,65 @@ def parse_bans(value):
     return bans
 
 
+def managed_rule(ruleset, ref):
+    managed = [r for r in ruleset.get('rules', []) if r.get('ref') == ref]
+    if len(managed) > 1:
+        raise RuntimeError(f'Multiple managed rules found: {ref}')
+    rule = managed[0] if managed else None
+    if rule:
+        if rule['action'] != 'block' or not rule.get('enabled', True):
+            raise RuntimeError(f'Managed rule disabled or action changed: {ref}; refusing to overwrite')
+        parse_bans(rule['expression'])
+    return rule
+
+
+def plan_rule(rule, ref, reason, response, offenders, allowlist, now, expiry, dry_run):
+    old = parse_bans(rule['expression']) if rule else {}
+    bans = {ip: deadline for ip, deadline in old.items() if deadline > now
+            and not any(ipaddress.ip_address(ip) in net for net in allowlist)}
+    for ip, evidence in offenders.items():
+        if ip not in bans:
+            bans[ip] = expiry
+            logging.info('%sban %s until %s rule=%s evidence=%s',
+                         'Would ' if dry_run else 'Planning ', ip, expiry, ref,
+                         json.dumps(evidence, sort_keys=True))
+    body = {'ref': ref, 'action': 'block', 'expression': expression(bans),
+            'description': f'404enforcer: {reason} - {HOST}',
+            'enabled': True, 'action_parameters': {'response': response}}
+    if rule and all(rule.get(key) == value for key, value in body.items()):
+        logging.info('No rule changes needed: %s', ref)
+        return None
+    logging.info('%s%s: %d active bans', 'Would update ' if dry_run else 'Updating ', ref, len(bans))
+    return body
+
+
 def enforce(api, dry_run=False, allowlist=(), now=None):
     supplied_now = now
     now = int(time.time()) if now is None else now
     ruleset = api.ruleset()
-    managed = [r for r in ruleset.get('rules', []) if r.get('ref') == REF]
-    if len(managed) > 1:
-        raise RuntimeError('Multiple managed rules found')
-    rule = managed[0] if managed else None
-    if rule and (rule['action'] != 'block' or not rule.get('enabled', True)):
-        raise RuntimeError('Managed rule disabled or action changed; refusing to overwrite')
-    old = parse_bans(rule['expression']) if rule else {}
-    bans = {ip: expiry for ip, expiry in old.items() if expiry > now
-            and not any(ipaddress.ip_address(ip) in net for net in allowlist)}
+    rule = managed_rule(ruleset, REF)
+    sequence_rule = managed_rule(ruleset, SEQUENCE_REF)
+    # Finish both reads and validate both expressions before publishing either rule.
     offenders = candidates(api.rows(now), allowlist)
-    offenders.update(candidates(
+    sequence_offenders = candidates(
         api.rows(now, query=SEQUENCE_QUERY, threshold=SEQUENCE_THRESHOLD),
-        allowlist, threshold=SEQUENCE_THRESHOLD, use_lower_bound=False))
-    # Start the hour just before publishing, not before potentially slow analytics.
+        allowlist, threshold=SEQUENCE_THRESHOLD, use_lower_bound=False)
     expiry = (int(time.time()) if supplied_now is None else supplied_now) + 3600
-    for ip in offenders:
-        if ip not in bans:
-            bans[ip] = expiry
-            logging.info('%sban %s until %s evidence=%s',
-                         'Would ' if dry_run else 'Planning ', ip, expiry,
-                         json.dumps(offenders[ip], sort_keys=True))
-    value = expression(bans)
-    response_matches = rule and rule.get('action_parameters', {}).get('response') == BLOCK_RESPONSE
-    if (rule and value == rule['expression'] and response_matches) or (not rule and not bans):
-        logging.info('No rule changes needed')
-        return
-    logging.info('%smanaged rule: %d active bans', 'Would update ' if dry_run else 'Updating ', len(bans))
-    if dry_run:
-        return
+    plans = [
+        (rule, plan_rule(rule, REF, '404 bans', BLOCK_RESPONSE, offenders,
+                         allowlist, now, expiry, dry_run)),
+        (sequence_rule, plan_rule(sequence_rule, SEQUENCE_REF, 'sequence.json bans',
+                                  SEQUENCE_BLOCK_RESPONSE, sequence_offenders,
+                                  allowlist, now, expiry, dry_run)),
+    ]
     path = api.base + '/rulesets/' + ruleset['id'] + '/rules'
-    body = {'action': 'block', 'expression': value, 'description': '404enforcer: ' + HOST,
-            'enabled': True, 'action_parameters': {'response': BLOCK_RESPONSE}}
-    if rule:
-        api.request('PATCH', path + '/' + rule['id'], body)
-    else:
-        body['ref'] = REF
-        api.request('POST', path, body)
+    if not dry_run:
+        for existing, body in plans:
+            if body is not None:
+                if existing:
+                    api.request('PATCH', path + '/' + existing['id'], body)
+                else:
+                    api.request('POST', path, body)
 
 
 def main():
