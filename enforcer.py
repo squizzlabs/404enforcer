@@ -18,6 +18,7 @@ HOST = 'r2z2.zkillboard.com'
 REF = 'enforcer404_r2z2_v2'
 SEQUENCE_REF = 'enforcer_sequence_r2z2_v1'
 LIMIT = 10000
+EXPRESSION_LIMIT = 4096
 THRESHOLD = 50
 SEQUENCE_THRESHOLD = 10
 
@@ -118,17 +119,39 @@ def candidates(rows, allowlist=(), threshold=None, use_lower_bound=True):
                 continue
         ip = ipaddress.ip_address(row['dimensions']['clientIP'])
         if not any(ip in network for network in allowlist):
-            result.setdefault(str(ip), {
+            evidence = {
                 'trigger': '404' if use_lower_bound else 'sequence',
                 'minute': row['dimensions']['datetimeMinute'],
                 'count': row['count'], 'threshold': threshold,
                 'confidenceLevel': 0.99 if use_lower_bound else None,
                 'confidence': confidence,
                 'sampleInterval': row.get('avg', {}).get('sampleInterval'),
-            })
+            }
+            if str(ip) not in result or severity(evidence) > severity(result[str(ip)]):
+                result[str(ip)] = evidence
     if invalid:
         logging.warning('Skipped %d above-threshold 404 rows with missing or invalid confidence data', invalid)
     return result
+
+
+def severity(evidence):
+    confidence = evidence['confidence']
+    return (float(confidence['lower']) if confidence else evidence['count'], evidence['count'])
+
+
+def fit_offenders(offenders):
+    # Keep the highest-severity prefix; ties are stable across runs.
+    ranked = sorted(offenders, key=lambda ip: (-severity(offenders[ip])[0],
+                                              -severity(offenders[ip])[1], ip))
+    selected = {}
+    size = len(f'(http.host eq "{HOST}" and ip.src in {{}})')
+    for ip in ranked:
+        added = len(ip) + bool(selected)
+        if size + added > EXPRESSION_LIMIT:
+            break
+        selected[ip] = offenders[ip]
+        size += added
+    return selected
 
 
 def expression(bans):
@@ -136,7 +159,7 @@ def expression(bans):
         return 'false'
     ips = sorted({str(ipaddress.ip_address(ip)) for ip in bans})
     value = f'(http.host eq "{HOST}" and ip.src in {{{" ".join(ips)}}})'
-    if len(value) > 4096:
+    if len(value) > EXPRESSION_LIMIT:
         raise RuntimeError('Managed rule exceeds Cloudflare 4096-character limit; no changes made')
     return value
 
@@ -153,6 +176,11 @@ def managed_rule(ruleset, ref):
 
 
 def plan_rule(rule, ref, reason, response, offenders, dry_run):
+    selected = fit_offenders(offenders)
+    if len(selected) < len(offenders):
+        logging.warning('%s: keeping %d of %d qualifying IPs within %d characters; omitted %d lower-ranked IPs',
+                        ref, len(selected), len(offenders), EXPRESSION_LIMIT, len(offenders) - len(selected))
+    offenders = selected
     for ip, evidence in offenders.items():
         logging.info('%sban %s rule=%s evidence=%s',
                      'Would keep ' if dry_run else 'Planning to keep ', ip, ref,

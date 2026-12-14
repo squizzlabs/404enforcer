@@ -154,7 +154,7 @@ Each expression contains only the hostname and an IP set, for example:
 (http.host eq "r2z2.zkillboard.com" and ip.src in {192.0.2.1 2001:db8::1})
 ```
 
-Every successful run replaces each list with its currently qualifying IPs and
+Every successful run replaces each list with its currently qualifying IPs that fit the rule and
 removes any that no longer qualify. An empty list becomes `false`. There are no
 per-IP expiry timestamps or separate expiry files. Under normal scheduling, an
 IP drops out roughly 62–82 minutes after its last qualifying minute, including
@@ -167,9 +167,18 @@ rules or changed actions cause the job to fail rather than overwrite the change.
 Unrelated rules are untouched. To stop enforcement, stop the container or remove
 the cron entry, and disable or delete the managed rules in Cloudflare.
 
-Each rule has Cloudflare's 4,096-character expression limit. All IPs share one set. Both analytics queries and both planned
-expressions are validated before any writes. If capacity is exceeded, the run
-fails without changing existing bans. Rule writes are separate API calls, so an
+Each rule stays within Cloudflare's 4,096-character expression limit, including
+the hostname and all syntax. When there are too many qualifying IPs, it keeps
+the highest-ranked IPs that fit, stopping before the next IP would exceed the
+limit. The 404 rule ranks by each IP's highest qualifying per-minute 99%
+confidence lower bound, then by estimated count. The sequence.json rule ranks
+by each IP's highest qualifying per-minute count. Remaining ties use IP text
+order for stable selection. Counts from different minutes are never summed.
+Each rule has its own character budget. Logs report how many qualifying IPs
+were omitted; ban decision logs describe only selected IPs.
+
+Both analytics queries and both planned expressions are validated before any
+writes. Rule writes are separate API calls, so an
 API failure can leave the first rule updated; the next run reconciles both.
 Analytics results are sorted by count;
 if either query returns 10,000 rows and the last is still above its threshold, the run also

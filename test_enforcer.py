@@ -177,17 +177,52 @@ class EnforcementTests(unittest.TestCase):
             self.assertEqual(end, 9840)
             self.assertEqual(end - start, 3600)
 
-    def test_invalid_second_rule_or_expression_prevents_all_writes(self):
+    def test_invalid_second_rule_prevents_all_writes(self):
         api = self.api(errors=[row('192.0.2.1', 80)])
         api.ruleset.return_value['rules'][1]['enabled'] = False
         with self.assertRaisesRegex(RuntimeError, 'disabled'):
             e.enforce(api, now=1000)
         api.request.assert_not_called()
-        api = self.api(errors=[row('192.0.2.1', 80)],
-                       sequence=[row(f'2001:db8::{i:x}', 11) for i in range(1, 400)])
-        with self.assertRaisesRegex(RuntimeError, '4096'):
+    def test_both_oversized_rules_keep_worst_offenders_without_timestamps(self):
+        entries = [row(f'2001:db8::{i:x}', 1000 + i) for i in range(1, 500)]
+        api = self.api(errors=entries, sequence=list(reversed(entries)))
+        with self.assertLogs(level='WARNING') as logs:
             e.enforce(api, now=1000)
-        api.request.assert_not_called()
+        self.assertEqual(api.request.call_count, 2)
+        self.assertEqual(len(logs.output), 2)
+        for call in api.request.call_args_list:
+            value = call.args[2]['expression']
+            self.assertLessEqual(len(value), 4096)
+            self.assertNotIn('timestamp', value)
+            ips = value.split('{')[1].split('}')[0].split()
+            self.assertLess(len(ips), len(entries))
+            self.assertEqual(set(ips), {f'2001:db8::{i:x}' for i in range(500 - len(ips), 500)})
+            next_ip = f'2001:db8::{499 - len(ips):x}'
+            self.assertGreater(len(value) + 1 + len(next_ip), 4096)
+
+    def test_ranking_uses_best_minute_and_confident_lower_bound(self):
+        entries = [row('192.0.2.1', 1000, lower=60),
+                   row('192.0.2.2', 100, lower=90),
+                   row('192.0.2.1', 200, lower=95)]
+        offenders = e.candidates(entries)
+        self.assertEqual(offenders['192.0.2.1']['count'], 200)
+        with patch.object(e, 'EXPRESSION_LIMIT', len(e.expression({'192.0.2.1'}))):
+            self.assertEqual(set(e.fit_offenders(offenders)), {'192.0.2.1'})
+            sequence = e.candidates(entries, threshold=10, use_lower_bound=False)
+            self.assertEqual(sequence['192.0.2.1']['count'], 1000)
+            self.assertEqual(set(e.fit_offenders(sequence)), {'192.0.2.1'})
+
+    def test_capacity_exact_boundary_and_deterministic_ties(self):
+        entries = [row('192.0.2.2', 80), row('192.0.2.1', 80)]
+        offenders = e.candidates(entries)
+        exact_size = len(e.expression(offenders))
+        with patch.object(e, 'EXPRESSION_LIMIT', exact_size):
+            self.assertEqual(set(e.fit_offenders(offenders)), set(offenders))
+        with patch.object(e, 'EXPRESSION_LIMIT', exact_size - 1):
+            self.assertEqual(set(e.fit_offenders(offenders)), {'192.0.2.1'})
+            self.assertEqual(e.fit_offenders(offenders),
+                             e.fit_offenders(e.candidates(list(reversed(entries)))))
+        self.assertEqual(e.fit_offenders({}), {})
 
     def test_sequence_failure_does_not_publish_partial_bans(self):
         api = self.api()
