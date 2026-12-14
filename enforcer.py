@@ -176,22 +176,20 @@ def managed_rule(ruleset, ref):
 
 
 def plan_rule(rule, ref, reason, response, offenders, dry_run):
+    label = '404' if ref == REF else 'sequence.json'
     selected = fit_offenders(offenders)
-    if len(selected) < len(offenders):
-        logging.warning('%s: keeping %d of %d qualifying IPs within %d characters; omitted %d lower-ranked IPs',
-                        ref, len(selected), len(offenders), EXPRESSION_LIMIT, len(offenders) - len(selected))
+    skipped = len(offenders) - len(selected)
     offenders = selected
-    for ip, evidence in offenders.items():
-        logging.info('%sban %s rule=%s evidence=%s',
-                     'Would keep ' if dry_run else 'Planning to keep ', ip, ref,
-                     json.dumps(evidence, sort_keys=True))
     body = {'ref': ref, 'action': 'block', 'expression': expression(offenders),
             'description': f'404enforcer: {reason} - {HOST}',
             'enabled': True, 'action_parameters': {'response': response}}
-    if rule and all(rule.get(key) == value for key, value in body.items()):
-        logging.info('No rule changes needed: %s', ref)
+    unchanged = rule and all(rule.get(key) == value for key, value in body.items())
+    status = 'unchanged' if unchanged else 'would update' if dry_run else 'updating'
+    suffix = f', {skipped} skipped (rule full)' if skipped else ''
+    logging.log(logging.WARNING if skipped else logging.INFO,
+                '%s: %s, %d bans%s', label, status, len(offenders), suffix)
+    if unchanged:
         return None
-    logging.info('%s%s: %d active bans', 'Would update ' if dry_run else 'Updating ', ref, len(offenders))
     return body
 
 
@@ -227,7 +225,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dry-run', action='store_true', help='Read analytics/rules without changing Cloudflare')
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
+                        datefmt='%Y-%m-%d %H:%M:%S')
     try:
         try:
             THRESHOLD = int(os.getenv('THRESHOLD', '50'))

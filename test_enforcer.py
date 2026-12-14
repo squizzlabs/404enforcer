@@ -20,8 +20,8 @@ class EnforcementTests(unittest.TestCase):
             e.enforce(api, now=1000)
         self.assertEqual(api.request.call_args.args[2]['expression'],
                          e.expression({'192.0.2.3'}))
-        self.assertIn('"lower": "50.01"', '\n'.join(logs.output))
-        self.assertIn('"trigger": "404"', '\n'.join(logs.output))
+        self.assertNotIn('192.0.2.', '\n'.join(logs.output))
+        self.assertIn('404: updating, 1 bans', '\n'.join(logs.output))
 
     def test_invalid_confidence_never_falls_back_to_count(self):
         valid = row('192.0.2.1', 100)['confidence']['count']

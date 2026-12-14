@@ -143,9 +143,10 @@ reported count above 10.
 
 This reduces false positives but does not make sampled analytics exact and may
 miss offenders near the threshold. Dry runs use the same selection policy but
-do not modify Cloudflare. Ban decision logs include the qualifying minute, trigger,
-count, threshold, confidence bounds and sample size when applicable, and sampling
-interval. These are aggregate decision records, not individual request logs.
+do not modify Cloudflare. Each rule logs one short summary: updating or unchanged,
+the ban count, and how many IPs were skipped if the rule is full. Dry runs say
+`would update`. API failures are logged as errors. Individual IPs and per-IP
+evidence are not logged; inspect the Cloudflare rules for the selected IPs.
 Dataset/field access depends on your Cloudflare entitlements.
 
 Each expression contains only the hostname and an IP set, for example:
@@ -175,7 +176,7 @@ confidence lower bound, then by estimated count. The sequence.json rule ranks
 by each IP's highest qualifying per-minute count. Remaining ties use IP text
 order for stable selection. Counts from different minutes are never summed.
 Each rule has its own character budget. Logs report how many qualifying IPs
-were omitted; ban decision logs describe only selected IPs.
+were omitted; individual IPs are not logged.
 
 Both analytics queries and both planned expressions are validated before any
 writes. Rule writes are separate API calls, so an
